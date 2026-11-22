@@ -8,7 +8,7 @@ from ui.update_reminders import stale_sku_updates
 def test_stale_sku_updates_uses_latest_snapshot_per_sku():
     products = pd.DataFrame(
         [
-            {"item_key": "tmall:old", "platform_product_id": "old", "product_title_current": "旧 SKU"},
+            {"item_key": "tmall:old", "platform": "tmall", "platform_product_id": "old", "product_title_current": "旧 SKU"},
             {"item_key": "tmall:fresh", "platform_product_id": "fresh", "product_title_current": "新 SKU"},
             {"item_key": "tmall:missing", "platform_product_id": "missing", "product_title_current": "无记录 SKU"},
         ]
@@ -24,6 +24,7 @@ def test_stale_sku_updates_uses_latest_snapshot_per_sku():
     result = stale_sku_updates(products, snapshots, now="2026-08-11 10:00")
 
     assert result["sku"].tolist() == ["missing", "old"]
+    assert result["platform"].tolist() == ["", "tmall"]
     assert result.loc[1, "last_update_at"] == pd.Timestamp("2026-07-10 10:00")
     assert result.loc[1, "days_since_update"] == 32
 

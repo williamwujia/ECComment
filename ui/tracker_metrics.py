@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from datetime import datetime
+import re
+
 import pandas as pd
 
 
@@ -164,6 +167,36 @@ def build_month_summary(content: pd.DataFrame) -> pd.DataFrame:
         missing = dates.str.strip().eq("")
         dates.loc[missing] = values.loc[missing]
     parsed = pd.to_datetime(dates, errors="coerce")
+    if parsed.isna().any():
+        missing_mask = parsed.isna()
+        missing_rows = reviews[missing_mask]
+        recovered = {}
+        for idx, row in missing_rows.iterrows():
+            ct = _text_series(pd.DataFrame([row]), "content_time").iloc[0] or _text_series(pd.DataFrame([row]), "review_time").iloc[0]
+            m = re.search(r"(?:^|[^\d])(\d{1,2})\s*[-/.月]\s*(\d{1,2})\s*日?", ct)
+            if not m:
+                continue
+            mo, d = int(m.group(1)), int(m.group(2))
+            if not (1 <= mo <= 12 and 1 <= d <= 31):
+                continue
+            ref_str = (
+                _text_series(pd.DataFrame([row]), "first_seen_at").iloc[0]
+                or _text_series(pd.DataFrame([row]), "first_seen_snapshot_id").iloc[0]
+                or _text_series(pd.DataFrame([row]), "last_seen_at").iloc[0]
+            )
+            m_yr = re.search(r"(20\d{2})[-_/.年]?(\d{1,2})?", ref_str)
+            if m_yr:
+                ref_year = int(m_yr.group(1))
+                ref_mo = int(m_yr.group(2)) if m_yr.group(2) else 12
+            else:
+                ref_year, ref_mo = datetime.now().year, datetime.now().month
+            year = ref_year if mo <= ref_mo else ref_year - 1
+            try:
+                recovered[idx] = pd.Timestamp(year, mo, d)
+            except ValueError:
+                pass
+        if recovered:
+            parsed = parsed.fillna(pd.Series(recovered))
     reviews = reviews[parsed.notna()].copy()
     if reviews.empty:
         return pd.DataFrame(columns=columns)

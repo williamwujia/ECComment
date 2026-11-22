@@ -42,7 +42,7 @@ from ui.sales_progress import (
     build_sales_history,
     sales_date_coverage,
 )
-from ui.update_reminders import stale_sku_updates
+from ui.update_reminders import platform_display_name, stale_sku_updates
 
 
 if __name__ == "__main__":
@@ -72,6 +72,8 @@ MAINTENANCE_PAGES = [
 ]
 NEW_PROJECT_OPTION = "__new_project__"
 PROJECTS_DIRECTORY = Path("projects")
+SALES_REVIEW_RATE_SESSION_KEY = "sales_review_rate_percent"
+SALES_REVIEW_RATE_WIDGET_KEY = "sales_review_rate_slider"
 
 
 @st.cache_data(show_spinner=False)
@@ -265,7 +267,7 @@ def discover_project_workbooks(root: str | Path = "projects") -> list[Path]:
         (
             path
             for path in directory.rglob("*.xlsx")
-            if not path.name.startswith("~$")
+            if not path.name.startswith((".", "~$"))
             and "backups" not in {part.casefold() for part in path.parts}
         ),
         key=lambda path: path.stat().st_mtime,
@@ -356,12 +358,14 @@ def render_brand_overview(
         f" 全部内容来源分布：{source_breakdown or '暂无内容'}。"
     )
 
-    history = sales_history_frame(sheets, project_id)
+    review_rate = current_sales_review_rate()
+    history = sales_history_frame(sheets, project_id, review_rate=review_rate)
     latest = build_latest_sales_progress(history)
     if not latest.empty:
         latest_sales = int(latest["estimated_sales"].sum())
         st.info(
-            "销售进展提示：按 5% 评论率估算，各商品最近有数据月份"
+            f"销售进展提示：按 {review_rate:.0%} 评论率估算，"
+            "各商品最近有数据月份"
             f"合计约 {latest_sales:,} 单。可在“销售进展”查看按月变化。"
         )
 
@@ -512,7 +516,7 @@ def render_brand_reviews(
             key="brand_review_levels",
         )
     query = st.text_input(
-        "搜索评论、追评、关键词或规格",
+        "搜索评论、追评、关键词、规格或日期",
         key="brand_review_query",
     ).strip()
     filtered = reviews
@@ -528,20 +532,8 @@ def render_brand_reviews(
             .isin(levels)
         ]
     if query:
-        mask = pd.Series(False, index=filtered.index)
-        for column in (
-            "content_text_clean",
-            "parent_text_clean",
-            "matched_keywords",
-            "sku",
-        ):
-            if column in filtered.columns:
-                mask |= filtered[column].fillna("").astype(str).str.contains(
-                    query,
-                    case=False,
-                    regex=False,
-                )
-        filtered = filtered[mask]
+        filtered = filter_brand_query(filtered, query)
+    filtered = sort_reviews_newest(filtered)
 
     metrics = st.columns(4)
     metrics[0].metric("当前评论", f"{len(filtered):,}")
@@ -576,7 +568,7 @@ def render_brand_reviews(
             "抱怨点": filtered.get("complaint_cn", ""),
             "AI 等级": filtered.get("evidence_level", ""),
             "AI 命中词": filtered.get("matched_keywords", ""),
-            "评论时间": filtered.get("content_time", ""),
+            "评论时间": review_display_time(filtered),
             "规格": filtered.get("sku", ""),
         }
     )
@@ -634,6 +626,7 @@ def render_brand_pre_purchase(
         filtered = filtered[boolean_series(filtered, "ai_candidate")]
     if query:
         filtered = filter_brand_query(filtered, query)
+    filtered = sort_reviews_newest(filtered)
 
     cards = st.columns(4)
     cards[0].metric("购前评论", f"{len(filtered):,}")
@@ -667,7 +660,7 @@ def render_brand_pre_purchase(
             "命中词": filtered.get("matched_keywords", ""),
             "表扬点": filtered.get("praise_cn", ""),
             "抱怨点": filtered.get("complaint_cn", ""),
-            "评论时间": filtered.get("content_time", ""),
+            "评论时间": review_display_time(filtered),
             "规格": filtered.get("sku", ""),
         }
     )
@@ -750,7 +743,7 @@ def render_brand_ai(
             "评论内容": filtered.get("content_text_clean", ""),
             "命中词": filtered.get("matched_keywords", ""),
             "情绪": filtered["_sentiment_name"],
-            "评论时间": filtered.get("content_time", ""),
+            "评论时间": review_display_time(filtered),
         }
     ).sort_values("等级")
     st.dataframe(table, width="stretch", height=620, hide_index=True)
@@ -855,6 +848,7 @@ def render_brand_high_value(
                 "geo_value",
             ],
         )
+    filtered = sort_reviews_newest(filtered)
     cards = st.columns(4)
     cards[0].metric("高价值评论", f"{len(filtered):,}")
     cards[1].metric(
@@ -884,7 +878,7 @@ def render_brand_high_value(
             "判断原因": filtered.get("sentiment_reason", ""),
             "内容价值": filtered.get("geo_value", ""),
             "AI 等级": filtered.get("evidence_level", ""),
-            "评论时间": filtered.get("content_time", ""),
+            "评论时间": review_display_time(filtered),
         }
     )
     st.dataframe(table, width="stretch", height=620, hide_index=True)
@@ -960,16 +954,28 @@ def render_sales_progress(
     project_id: str,
 ) -> None:
     st.title("销售进展")
+    review_rate_percent = st.slider(
+        "预计评论率",
+        min_value=1,
+        max_value=30,
+        value=round(current_sales_review_rate() * 100),
+        step=1,
+        format="%d%%",
+        key=SALES_REVIEW_RATE_WIDGET_KEY,
+        on_change=remember_sales_review_rate,
+        help="假设每 100 位购买客户中有多少位会留下主评论。",
+    )
+    review_rate = review_rate_percent / 100
     st.caption(
-        "按评论自身日期统计自然月评论数，并假设 5% 的客户会评论："
-        "估算销量 = 评论数 ÷ 5%（每条评论约对应 20 单）。"
+        f"按评论自身日期统计自然月评论数，并假设 {review_rate_percent}% "
+        "的客户会评论：估算销量 = 评论数 ÷ 预计评论率。"
         "这是模型估算，不是平台真实订单数据；评论可能晚于购买发生，"
         "未结束月份仅代表截至当前已采集的评论。"
     )
     content = project_frame(
         sheets.get("content_master", pd.DataFrame()), project_id
     )
-    history = sales_history_frame(sheets, project_id)
+    history = sales_history_frame(sheets, project_id, review_rate=review_rate)
     coverage = sales_date_coverage(content)
     if history.empty:
         st.info("当前没有带有效评论日期的主评论，暂时无法估算销量变化。")
@@ -1002,7 +1008,9 @@ def render_sales_progress(
         markers=True,
         labels={"sales_month": "评论月份", "estimated_sales": "估算销量"},
     )
-    chart.update_layout(yaxis_title="估算销量（单，按 5% 评论率）")
+    chart.update_layout(
+        yaxis_title=f"估算销量（单，按 {review_rate_percent}% 评论率）"
+    )
     st.plotly_chart(chart, width="stretch")
 
     shown = latest.copy()
@@ -1034,13 +1042,32 @@ def render_sales_progress(
 
 
 def sales_history_frame(
-    sheets: dict[str, pd.DataFrame], project_id: str
+    sheets: dict[str, pd.DataFrame],
+    project_id: str,
+    *,
+    review_rate: float | None = None,
 ) -> pd.DataFrame:
     return build_sales_history(
         project_frame(sheets.get("content_master", pd.DataFrame()), project_id),
         project_frame(sheets.get("products", pd.DataFrame()), project_id),
-        review_rate=DEFAULT_REVIEW_RATE,
+        review_rate=(
+            review_rate if review_rate is not None else DEFAULT_REVIEW_RATE
+        ),
     )
+
+
+def current_sales_review_rate() -> float:
+    percent = st.session_state.get(
+        SALES_REVIEW_RATE_SESSION_KEY,
+        int(DEFAULT_REVIEW_RATE * 100),
+    )
+    return float(percent) / 100
+
+
+def remember_sales_review_rate() -> None:
+    st.session_state[SALES_REVIEW_RATE_SESSION_KEY] = st.session_state[
+        SALES_REVIEW_RATE_WIDGET_KEY
+    ]
 
 
 def render_brand_guide() -> None:
@@ -1050,7 +1077,7 @@ def render_brand_guide() -> None:
 这个入口面向品牌侧查看者，只负责查看和导出，不承担数据更新。
 
 - **品牌总览**：查看评论、问大家、情绪分类和 AI 影响 A–D 分级。
-- **销售进展**：按评论日期统计月度评论数，并以 5% 评论率估算销量及环比变化。
+- **销售进展**：按评论日期统计月度评论数，并通过评论率滑块估算销量及环比变化；默认评论率为 5%。
 - **评论洞察**：按商品、情绪和 AI 等级筛选评论，查看表扬点与抱怨点。
 - **购前评论**：单独查看消费者买前的比较、选择、顾虑和决策证据。
 - **AI 影响**：查看逐月三色趋势，并集中查看 A–D 各级证据及对应原文。
@@ -1106,6 +1133,7 @@ def render_stale_sku_reminder(
     st.warning(f"更新提醒：本项目有 {len(stale_items)} 条待更新记录。")
     with st.expander("查看待更新 SKU", expanded=False):
         display = stale_items.copy()
+        display["platform"] = display["platform"].map(platform_display_name)
         display["last_update_at"] = display["last_update_at"].map(
             lambda value: "暂无更新记录"
             if pd.isna(value)
@@ -1117,6 +1145,7 @@ def render_stale_sku_reminder(
         show_table(
             display,
             columns=[
+                "platform",
                 "sku",
                 "product_title_current",
                 "last_update_at",
@@ -1983,6 +2012,7 @@ def brand_review_export(frame: pd.DataFrame) -> pd.DataFrame:
             "item_key",
             "content_text_clean",
             "parent_text_clean",
+            "content_date",
             "content_time",
             "sku",
             "sentiment_label_cn",
@@ -2010,6 +2040,36 @@ def high_value_export(frame: pd.DataFrame) -> pd.DataFrame:
     return base
 
 
+def review_display_time(frame: pd.DataFrame) -> pd.Series:
+    raw_time = (
+        frame.get("content_time", pd.Series("", index=frame.index))
+        .fillna("")
+        .astype(str)
+    )
+    raw_date = (
+        frame.get("content_date", pd.Series("", index=frame.index))
+        .fillna("")
+        .astype(str)
+    )
+    return raw_time.where(
+        raw_time.str.contains(r"20\d{2}"),
+        raw_date.where(raw_date.str.contains(r"20\d{2}"), raw_time),
+    )
+
+
+def sort_reviews_newest(frame: pd.DataFrame) -> pd.DataFrame:
+    if frame.empty:
+        return frame
+    sort_key = pd.to_datetime(
+        review_display_time(frame), format="mixed", errors="coerce", utc=True
+    )
+    if "content_date" in frame:
+        dates = pd.to_datetime(frame["content_date"], format="mixed", errors="coerce", utc=True)
+        sort_key = sort_key.fillna(dates)
+    order = sort_key.reset_index(drop=True).sort_values(ascending=False, kind="stable")
+    return frame.iloc[order.index]
+
+
 def filter_brand_query(
     frame: pd.DataFrame,
     query: str,
@@ -2021,6 +2081,8 @@ def filter_brand_query(
         "parent_text_clean",
         "matched_keywords",
         "sku",
+        "content_date",
+        "content_time",
         *(extra_columns or []),
     ]
     mask = pd.Series(False, index=frame.index)
