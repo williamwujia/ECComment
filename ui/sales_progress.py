@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from datetime import datetime
+import re
+
 import pandas as pd
 
 
@@ -109,6 +112,42 @@ def _dated_primary_reviews(content: pd.DataFrame) -> pd.DataFrame:
         if column not in reviews.columns:
             continue
         dates = dates.fillna(pd.to_datetime(reviews[column], errors="coerce"))
+
+    # Fallback: recover short dates like MM-DD from content_time/review_time
+    if dates.isna().any():
+        missing_mask = dates.isna()
+        missing_rows = reviews[missing_mask]
+        recovered = {}
+        for idx, row in missing_rows.iterrows():
+            ct = (
+                _text_series(pd.DataFrame([row]), "content_time").iloc[0]
+                or _text_series(pd.DataFrame([row]), "review_time").iloc[0]
+            )
+            m = re.search(r"(?:^|[^\d])(\d{1,2})\s*[-/.月]\s*(\d{1,2})\s*日?", ct)
+            if not m:
+                continue
+            mo, d = int(m.group(1)), int(m.group(2))
+            if not (1 <= mo <= 12 and 1 <= d <= 31):
+                continue
+            ref_str = (
+                _text_series(pd.DataFrame([row]), "first_seen_at").iloc[0]
+                or _text_series(pd.DataFrame([row]), "first_seen_snapshot_id").iloc[0]
+                or _text_series(pd.DataFrame([row]), "last_seen_at").iloc[0]
+            )
+            m_yr = re.search(r"(20\d{2})[-_/.年]?(\d{1,2})?", ref_str)
+            if m_yr:
+                ref_year = int(m_yr.group(1))
+                ref_mo = int(m_yr.group(2)) if m_yr.group(2) else 12
+            else:
+                ref_year, ref_mo = datetime.now().year, datetime.now().month
+            year = ref_year if mo <= ref_mo else ref_year - 1
+            try:
+                recovered[idx] = pd.Timestamp(year, mo, d)
+            except ValueError:
+                pass
+        if recovered:
+            dates = dates.fillna(pd.Series(recovered))
+
     reviews = reviews[reviews["item_key"].ne("") & dates.notna()].copy()
     reviews["sales_month"] = dates.loc[reviews.index].dt.strftime("%Y-%m")
     return reviews

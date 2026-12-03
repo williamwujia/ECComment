@@ -201,3 +201,54 @@ def test_sentiment_metrics_report_pipeline_sources_and_details() -> None:
     assert metrics["failed_count"] == 0
     assert metrics["sentiment_counts"]["P"] == 1
     assert metrics["sentiment_counts"]["M"] == 1
+
+
+def test_brand_review_export_and_display_time_includes_dates() -> None:
+    from tracker_ui import (
+        brand_review_export,
+        filter_brand_query,
+        review_display_time,
+        sort_reviews_newest,
+    )
+
+    df = pd.DataFrame(
+        [
+            {
+                "product_title": "护眼灯",
+                "item_key": "jd:1",
+                "content_text_clean": "质量很好",
+                "content_time": "10-25",
+                "content_date": "2026-10-25",
+                "sku": "蓝色",
+            },
+            {
+                "product_title": "护眼灯",
+                "item_key": "jd:1",
+                "content_text_clean": "一般般",
+                "content_time": "2026-08-01 10:00",
+                "content_date": "2026-08-01",
+                "sku": "白色",
+            },
+        ]
+    )
+
+    # 1. Export contains content_date
+    export = brand_review_export(df)
+    assert "content_date" in export.columns
+    assert export.loc[0, "content_date"] == "2026-10-25"
+
+    # 2. Display time normalizes short time using content_date
+    display = review_display_time(df)
+    assert display.iloc[0] == "2026-10-25"
+    assert display.iloc[1] == "2026-08-01 10:00"
+
+    # 3. Search query filters by date
+    oct_match = filter_brand_query(df, "2026-10")
+    assert len(oct_match) == 1
+    assert oct_match.iloc[0]["content_date"] == "2026-10-25"
+
+    # 4. Sort newest first
+    reversed_df = df.iloc[::-1].copy()
+    sorted_df = sort_reviews_newest(reversed_df)
+    assert sorted_df.iloc[0]["content_date"] == "2026-10-25"
+    assert sorted_df.iloc[1]["content_date"] == "2026-08-01"

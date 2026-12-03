@@ -23,13 +23,15 @@ const chrome = {
   storage: {
     local: {
       async get(keys) {
-        return Object.fromEntries(keys.map(key => [key, storage[key]]));
+        const list = Array.isArray(keys) ? keys : [keys];
+        return Object.fromEntries(list.map(key => [key, storage[key]]));
       },
       async set(values) {
         Object.assign(storage, values);
       },
       async remove(keys) {
-        for (const key of keys) delete storage[key];
+        const list = Array.isArray(keys) ? keys : [keys];
+        for (const key of list) delete storage[key];
       }
     }
   },
@@ -71,6 +73,9 @@ const chrome = {
     }
   },
   runtime: {
+    getURL(path) {
+      return `chrome-extension://test/${path}`;
+    },
     onMessage: {
       addListener(listener) {
         listeners.message = listener;
@@ -104,6 +109,15 @@ const source = fs.readFileSync(
 vm.runInContext(source, context);
 await new Promise(resolve => setImmediate(resolve));
 
+const mergedImageCount = vm.runInContext(`
+  mergeCollected([{
+    product_id: '100', product_url: '${firstUrl}', review_text_raw: '已经保存的评论',
+    image_count: 1, review_images: [{source_url: 'https://img30.360buyimg.com/a.jpg'}]
+  }]);
+  collected[0].image_count;
+`, context);
+assert.equal(mergedImageCount, 1);
+
 await vm.runInContext('startScrapeWithRetry(7, queue[0])', context);
 
 assert.equal(storage.jdQueue.length, 1);
@@ -116,5 +130,41 @@ assert.deepEqual(calls.at(-1), ['update', secondUrl]);
 
 await vm.runInContext('runNext()', context);
 assert.deepEqual(calls.at(-1), ['reload', secondUrl]);
+
+await vm.runInContext(`
+  queue = [];
+  collected = [{
+    platform: 'jd', product_id: '200', product_url: '${secondUrl}',
+    review_text_raw: '带图片的评论', image_count: 1,
+    review_images: [{source_url: 'data:image/png;base64,AQID'}]
+  }];
+  runNext();
+`, context);
+assert.equal(storage.jdCollected.length, 1);
+assert.ok(storage.jdPendingImageExport);
+assert.equal(calls.filter(call => call[0] === 'download').length, 1);
+
+listeners.message(
+  {type: 'IMAGE_EXPORT_DONE', reviewCount: 1, imageCount: 1, successCount: 1},
+  {url: 'https://item.jd.com/200.html'},
+  () => {}
+);
+listeners.message(
+  {type: 'IMAGE_EXPORT_FAILED', error: 'spoof'},
+  {url: 'https://item.jd.com/200.html'},
+  () => {}
+);
+await new Promise(resolve => setImmediate(resolve));
+assert.ok(storage.jdPendingImageExport);
+assert.equal(storage.jdCollected.length, 1);
+
+listeners.message(
+  {type: 'IMAGE_EXPORT_DONE', reviewCount: 1, imageCount: 1, successCount: 1},
+  {url: 'chrome-extension://test/image_export.html'},
+  () => {}
+);
+await new Promise(resolve => setImmediate(resolve));
+assert.equal(storage.jdPendingImageExport, undefined);
+assert.equal(storage.jdCollected, undefined);
 
 console.log('JD extension recovery tests passed');

@@ -728,6 +728,84 @@ class ReviewCsvImportTests(unittest.TestCase):
             products = pd.read_excel(workbook, sheet_name="products").fillna("")
             self.assertEqual(products.iloc[0]["product_title_current"], "")
 
+    def test_jd_csv_short_date_normalized_with_reference_year(self):
+        from extractor.review_csv import normalize_csv_date
+        from datetime import datetime
+
+        ref = datetime(2026, 10, 26)
+        time1, date1 = normalize_csv_date("10-25", reference_date=ref)
+        self.assertEqual(time1, "2026-10-25")
+        self.assertEqual(date1, "2026-10-25")
+
+        time2, date2 = normalize_csv_date("09-28 14:30", reference_date=ref)
+        self.assertEqual(time2, "2026-09-28 14:30")
+        self.assertEqual(date2, "2026-09-28")
+
+        # Previous year case: review is 12-15 when reference is October 2026
+        time3, date3 = normalize_csv_date("12-15", reference_date=ref)
+        self.assertEqual(time3, "2025-12-15")
+        self.assertEqual(date3, "2025-12-15")
+
+        # Full date cases
+        time4, date4 = normalize_csv_date("2026-08-01 10:00:00")
+        self.assertEqual(time4, "2026-08-01 10:00:00")
+        self.assertEqual(date4, "2026-08-01")
+
+        time5, date5 = normalize_csv_date("2025/11/20")
+        self.assertEqual(time5, "2025/11/20")
+        self.assertEqual(date5, "2025-11-20")
+
+        # Relative date case
+        time6, date6 = normalize_csv_date("今天", reference_date=ref)
+        self.assertEqual(time6, "2026-10-26")
+        self.assertEqual(date6, "2026-10-26")
+
+        # Out-of-range relative days must not raise OverflowError
+        time7, date7 = normalize_csv_date("9999999999天前", reference_date=ref)
+        self.assertEqual((time7, date7), ("9999999999天前", ""))
+        time8, date8 = normalize_csv_date("50000天前", reference_date=ref)
+        self.assertEqual((time8, date8), ("50000天前", ""))
+
+        # End-to-end import verification with short dates
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            workbook = root / "project.xlsx"
+            csv_path = root / "jd_reviews_20261026043735.csv"
+            create_project(str(workbook), "p1", "消费者反馈洞察")
+            pd.DataFrame([
+                {
+                    "platform": "jd",
+                    "product_id": "10069722573134",
+                    "product_url": "https://item.jd.com/10069722573134.html",
+                    "product_title": "MindDuo2护眼台灯",
+                    "user_name_masked": "j***m",
+                    "rating": "5",
+                    "review_time": "10-25",
+                    "sku": "冰雪蓝",
+                    "review_text_raw": "自动调节光 很好",
+                },
+                {
+                    "platform": "jd",
+                    "product_id": "10069722573134",
+                    "product_url": "https://item.jd.com/10069722573134.html",
+                    "product_title": "MindDuo2护眼台灯",
+                    "user_name_masked": "u***h",
+                    "rating": "5",
+                    "review_time": "09-22",
+                    "sku": "云朵白",
+                    "review_text_raw": "喜欢自动调光功能",
+                },
+            ]).to_csv(csv_path, index=False, encoding="utf-8-sig")
+
+            update_project_files(
+                str(workbook), "p1", [str(csv_path)], enable_sentiment=False
+            )
+
+            contents = pd.read_excel(workbook, sheet_name="content_master")
+            self.assertEqual(len(contents), 2)
+            self.assertEqual(list(contents["content_date"]), ["2026-10-25", "2026-09-22"])
+            self.assertEqual(list(contents["content_time"]), ["2026-10-25", "2026-09-22"])
+
 
 if __name__ == "__main__":
     unittest.main()

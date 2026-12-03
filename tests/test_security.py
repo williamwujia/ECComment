@@ -6,6 +6,7 @@ import zipfile
 
 from security.update_rate_limit import UpdateRateLimiter
 from security.upload_limits import UploadLimitError, UploadLimits, validate_upload_batch
+from ui.export import csv_bytes
 
 
 class SecurityLimitTests(unittest.TestCase):
@@ -50,3 +51,34 @@ class SecurityLimitTests(unittest.TestCase):
         limiter.finish()
         now[0] = 62.0
         self.assertIn("一小时", limiter.try_begin())
+
+    def test_csv_bytes_neutralizes_formula_injection_while_preserving_numbers(self):
+        import pandas as pd
+
+        frame = pd.DataFrame(
+            [
+                {
+                    "text": "=CMD|' /C calc'!A0",
+                    "plus": "+SUM(1,2)",
+                    "at": "@SUM(A1)",
+                    "minus_expr": "-1+1",
+                    "num_str": "-0.25",
+                    "score": 100,
+                    "neg_num": -0.25,
+                    "normal": "正常评论",
+                }
+            ]
+        )
+
+        exported = csv_bytes(frame).decode("utf-8-sig")
+        parsed = pd.read_csv(io.StringIO(exported), dtype=object)
+        row = parsed.iloc[0]
+
+        self.assertEqual(row["text"], "'=CMD|' /C calc'!A0")
+        self.assertEqual(row["plus"], "'+SUM(1,2)")
+        self.assertEqual(row["at"], "'@SUM(A1)")
+        self.assertEqual(row["minus_expr"], "'-1+1")
+        self.assertEqual(row["num_str"], "-0.25")
+        self.assertEqual(row["score"], "100")
+        self.assertEqual(row["neg_num"], "-0.25")
+        self.assertEqual(row["normal"], "正常评论")
